@@ -1,280 +1,186 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { memoryStorage, localChannel, QueryClient, Query } from "./tinyquery.js";
+import { QueryClient, Query } from "./tinyquery.js";
 
-// Polyfill navigator.locks with a simple async mutex
-const lockQueues = new Map();
-Object.defineProperty(globalThis, "navigator", {
-	value: {
-		locks: {
-			/** @param {string} key @param {(lock: any) => Promise<any>} fn */
-			async request(key, fn) {
-				while (lockQueues.has(key)) await lockQueues.get(key);
-				const promise = fn({ name: key, mode: "exclusive" });
-				lockQueues.set(key, promise);
-				try {
-					return await promise;
-				} finally {
-					lockQueues.delete(key);
-				}
-			},
-		},
-	},
-	writable: true,
-	configurable: true,
-});
-
-/** @returns {{ storage: ReturnType<typeof memoryStorage>, channel: ReturnType<typeof localChannel>, client: QueryClient }} */
-function setup() {
-	const storage = memoryStorage();
-	const channel = localChannel();
-	const client = new QueryClient({ storage, channel });
-	return { storage, channel, client };
-}
-
-/** Wait for pending microtasks / async init to flush */
-const flush = () => new Promise((r) => setTimeout(r, 10));
+/** Wait for pending promise callbacks to run */
+const flush = () => new Promise((r) => setImmediate(r));
 
 describe("QueryClient", () => {
-	test("basic query resolves with data", async () => {
-		const { client } = setup();
-		const obs = await client.query("users", async () => [1, 2, 3]);
-		assert.deepEqual(obs.get(), { status: "success", data: [1, 2, 3] });
+	test("query resolves with data and caches it", async () => {
+		const client = new QueryClient();
+		assert.deepEqual(await client.query("users", async () => [1, 2, 3]), [1, 2, 3]);
+		assert.deepEqual(client.obs("users").get(), { status: "success", data: [1, 2, 3] });
 	});
 
-	test("query error is captured", async () => {
-		const { client } = setup();
+	test("query error rejects and is captured in state", async () => {
+		const client = new QueryClient();
 		const err = new Error("boom");
-		const obs = await client.query("fail", async () => {
-			throw err;
-		});
-		assert.equal(obs.get().status, "error");
-		assert.equal(obs.get().error, err);
+		await assert.rejects(
+			client.query("fail", async () => {
+				throw err;
+			}),
+			(e) => e === err,
+		);
+		assert.deepEqual(client.obs("fail").get(), { status: "error", error: err });
 	});
 
-	test("successful query persists to storage", async () => {
-		const { client, storage } = setup();
-		await client.query("k", async () => "val");
-		assert.equal(await storage.get("k"), "val");
+	test("obs returns the same observable for a key", () => {
+		const client = new QueryClient();
+		assert.equal(client.obs("k"), client.obs("k"));
+		assert.notEqual(client.obs("k"), client.obs("other"));
 	});
 
-	test("failed query does not persist to storage", async () => {
-		const { client, storage } = setup();
-		await client.query("k", async () => {
-			throw new Error("nope");
-		});
-		assert.equal(await storage.get("k"), undefined);
-	});
+	test("subscribers see loading, then success, keeping previous data while loading", async () => {
+		const client = new QueryClient();
+		await client.query("k", async () => "first");
 
-	test("second query for same key returns same observable", async () => {
-		const { client } = setup();
-		const obs1 = await client.query("k", async () => "a");
-		await flush();
-		const obs2 = await client.query("k", async () => "b");
-		await flush();
-		assert.equal(obs1, obs2);
-		assert.equal(obs1.get().data, "b");
-	});
-
-	test("subscriber sees status transitions", async () => {
-		const { client } = setup();
-		/** @type {any[]} */
+		/** @type {import("./tinyquery.js").QueryState[]} */
 		const states = [];
-
-		// First query to create the observable
-		const obs = await client.query("k", async () => "first");
-		await flush();
-
-		obs.subscribe((s) => states.push(s));
-
-		// Second query — subscriber should see loading, then success
-		// (plus a channel echo that re-sets the same success state)
+		client.obs("k").subscribe((s) => states.push(s));
 		await client.query("k", async () => "second");
-		await flush();
 
-		assert.equal(states[0].status, "loading");
-		assert.equal(states[1].status, "success");
-		assert.equal(states[1].data, "second");
-		// Channel echo re-sets the same success state
-		assert.equal(states[2].status, "success");
-		assert.equal(states[2].data, "second");
+		assert.deepEqual(states, [
+			{ status: "loading", data: "first" },
+			{ status: "success", data: "second" },
+		]);
 	});
 
-	test("channel publish broadcasts success to other clients", async () => {
-		const storage = memoryStorage();
-		const channel = localChannel();
-		const client1 = new QueryClient({ storage, channel });
-		const client2 = new QueryClient({ storage, channel });
-
-		const obs1 = await client1.query("k", async () => "from-1");
-		await flush();
-
-		// client2 queries the same key — it will pick up stored value,
-		// then refetch
-		const obs2 = await client2.query("k", async () => "from-2");
-		await flush();
-
-		assert.equal(obs2.get().data, "from-2");
-
-		// client1's observable should have been updated via the channel
-		assert.equal(obs1.get().data, "from-2");
+	test("concurrent queries for the same key share one request", async () => {
+		const client = new QueryClient();
+		let calls = 0;
+		const results = await Promise.all([client.query("k", async () => ++calls), client.query("k", async () => ++calls)]);
+		assert.deepEqual(results, [1, 1]);
+		assert.equal(calls, 1);
 	});
 
-	test("cached data is returned on first load", async () => {
-		const storage = memoryStorage();
-		const channel = localChannel();
+	test("a key can be queried again once its previous request settles", async () => {
+		const client = new QueryClient();
+		let calls = 0;
+		await client.query("k", async () => ++calls);
+		assert.equal(await client.query("k", async () => ++calls), 2);
 
-		// Pre-seed storage
-		await storage.set("k", { data: "cached" });
-
-		const client = new QueryClient({ storage, channel });
-
-		const obs = await client.query("k", async () => "fresh");
-
-		// Final state is fresh data
-		assert.equal(obs.get().data, "fresh");
+		await assert.rejects(
+			client.query("k", async () => {
+				throw new Error("nope");
+			}),
+		);
+		assert.equal(await client.query("k", async () => ++calls), 3);
 	});
 
-	test("lock deduplicates concurrent queries", async () => {
-		const { client } = setup();
-		let callCount = 0;
-
-		const p1 = client.query("k", async () => {
-			callCount++;
-			return "result";
+	test("initialData seeds a key the first time it's used", () => {
+		/** @type {string[]} */
+		const requested = [];
+		const client = new QueryClient({
+			initialData: (key) => {
+				requested.push(key);
+				return key === "cached" ? "from storage" : undefined;
+			},
 		});
 
-		const p2 = client.query("k", async () => {
-			callCount++;
-			return "result2";
-		});
-
-		const [obs1, obs2] = await Promise.all([p1, p2]);
-
-		// The second query's fn should be skipped because the first
-		// already resolved while the second was waiting for the lock
-		assert.equal(callCount, 1);
-		assert.equal(obs1.get().data, "result");
-		assert.equal(obs2.get().data, "result");
+		assert.deepEqual(client.obs("cached").get(), { status: "success", data: "from storage" });
+		assert.equal(client.obs("missing").get().data, undefined);
+		client.obs("cached");
+		assert.deepEqual(requested, ["cached", "missing"]);
 	});
 });
 
-/** @param {import("./tinyquery.js").QueryClient} client */
+/**
+ * @param {QueryClient} client
+ * @param {Omit<import("./tinyquery.js").QueryOptions<any, any[], any>, "set">} options
+ */
 function createQuery(client, options) {
 	/** @type {import("./tinyquery.js").QueryState[]} */
 	const states = [];
-	const query = new Query(client, {
-		...options,
-		set: (s) => states.push(s),
-	});
+	const query = new Query(client, { ...options, set: (s) => states.push(s) });
 	return { query, states };
 }
 
 describe("Query", () => {
-	test("lazy fetch on first data access", async () => {
-		const { client } = setup();
+	test("sets the cached state on construction without fetching", async () => {
+		const client = new QueryClient({ initialData: () => "cached" });
 		let called = false;
-		const { query, states } = createQuery(client, {
-			params: { id: 1 },
-			key: (p) => ["item", p.id],
+		const { states } = createQuery(client, {
+			params: {},
+			key: () => ["k"],
 			query: async () => {
 				called = true;
-				return "result";
+				return "fresh";
 			},
 		});
 
+		assert.deepEqual(states, [{ status: "success", data: "cached" }]);
 		await flush();
 		assert.equal(called, false);
-
-		// Accessing .data triggers the fetch
-		const _data = query.data;
-		await flush();
-
-		assert.equal(called, true);
-		assert.equal(query.data, "result");
 	});
 
-	test("set callback receives state updates", async () => {
-		const { client } = setup();
+	test("ensureFetched fetches only once", async () => {
+		const client = new QueryClient();
+		let calls = 0;
 		const { query, states } = createQuery(client, {
 			params: {},
 			key: () => ["k"],
-			query: async () => "value",
+			query: async () => ++calls,
 		});
 
+		query.ensureFetched();
+		query.ensureFetched();
 		await flush();
 
-		// Trigger fetch
-		query.fetch();
-		await flush();
-
-		const last = states[states.length - 1];
-		assert.equal(last.status, "success");
-		assert.equal(last.data, "value");
+		assert.equal(calls, 1);
+		assert.deepEqual(states.at(-1), { status: "success", data: 1 });
 	});
 
-	test("explicit fetch triggers query", async () => {
-		const { client } = setup();
-		let callCount = 0;
-		const { query } = createQuery(client, {
+	test("refetch runs the query again", async () => {
+		const client = new QueryClient();
+		let calls = 0;
+		const { query, states } = createQuery(client, {
 			params: {},
 			key: () => ["k"],
-			query: async () => ++callCount,
+			query: async () => ++calls,
 		});
 
-		await flush();
+		await query.refetch();
+		await query.refetch();
 
-		query.fetch();
-		await flush();
-		assert.equal(query.data, 1);
-
-		query.fetch();
-		await flush();
-		assert.equal(query.data, 2);
+		assert.equal(calls, 2);
+		assert.deepEqual(states.at(-1), { status: "success", data: 2 });
 	});
 
-	test("params setter re-fetches on key change", async () => {
-		const { client } = setup();
+	test("params setter refetches when the key changes", async () => {
+		const client = new QueryClient();
 		const { query, states } = createQuery(client, {
 			params: { id: 1 },
 			key: (p) => ["item", p.id],
 			query: async (key) => `data-${key[1]}`,
 		});
 
+		query.ensureFetched();
 		await flush();
-
-		// Access data to trigger initial fetch
-		query.data;
-		await flush();
-
 		query.params = { id: 2 };
 		await flush();
 
-		assert.equal(query.data, "data-2");
+		assert.deepEqual(states.at(-1), { status: "success", data: "data-2" });
 	});
 
-	test("params setter skips fetch when key is unchanged", async () => {
-		const { client } = setup();
-		let callCount = 0;
+	test("params setter skips fetch when the key is unchanged", async () => {
+		const client = new QueryClient();
+		let calls = 0;
 		const { query } = createQuery(client, {
 			params: { id: 1, name: "a" },
 			key: (p) => ["item", p.id],
-			query: async () => ++callCount,
+			query: async () => ++calls,
 		});
 
+		query.ensureFetched();
 		await flush();
-		query.data;
-		await flush();
-		assert.equal(callCount, 1);
-
-		// Different params object but same key
 		query.params = { id: 1, name: "b" };
 		await flush();
-		assert.equal(callCount, 1);
+
+		assert.equal(calls, 1);
 	});
 
 	test("query error surfaces in set callback", async () => {
-		const { client } = setup();
+		const client = new QueryClient();
 		const err = new Error("boom");
 		const { query, states } = createQuery(client, {
 			params: {},
@@ -284,52 +190,23 @@ describe("Query", () => {
 			},
 		});
 
-		await flush();
-		query.fetch();
-		await flush();
-
-		const errorState = states.find((s) => s.status === "error");
-		assert.ok(errorState);
-		assert.equal(errorState.error, err);
+		await assert.rejects(query.refetch(), (e) => e === err);
+		assert.deepEqual(states.at(-1), { status: "error", error: err });
 	});
 
-	test("dispose unsubscribes from observable", async () => {
-		const { client } = setup();
+	test("dispose stops state updates", async () => {
+		const client = new QueryClient();
 		const { query, states } = createQuery(client, {
 			params: {},
 			key: () => ["k"],
 			query: async () => "val",
 		});
 
-		await flush();
-		query.fetch();
-		await flush();
-
+		await query.refetch();
 		const countBefore = states.length;
 		query[Symbol.dispose]();
 
-		// Re-query the same key via client — the disposed query should not receive updates
 		await client.query(JSON.stringify(["k"]), async () => "new-val");
-		await flush();
-
 		assert.equal(states.length, countBefore);
-	});
-
-	test("init loads cached data via set callback", async () => {
-		const storage = memoryStorage();
-		const channel = localChannel();
-		await storage.set(JSON.stringify(["k"]), { data: "cached" });
-		const client = new QueryClient({ storage, channel });
-
-		const { states } = createQuery(client, {
-			params: {},
-			key: () => ["k"],
-			query: async () => "fresh",
-		});
-
-		await flush();
-
-		const initState = states.find((s) => s.data === "cached");
-		assert.ok(initState, "set callback should receive cached data on init");
 	});
 });

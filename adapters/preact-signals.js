@@ -8,24 +8,24 @@ import { signal } from "@preact/signals";
 import { Query as CoreQuery } from "../tinyquery.js";
 
 /**
- * @template {any} Params
+ * @template Params
  * @template {any[]} Key
- * @template {any} Data
+ * @template Data
  * @extends {CoreQuery<Params, Key, Data>}
  */
 export class Query extends CoreQuery {
-	#state = signal(CoreQuery.DEFAULT_STATE);
+	/** @type {import("@preact/signals").Signal<import("../tinyquery.js").QueryState>} */
+	#state;
 
 	/**
 	 * @param {import("../tinyquery.js").QueryClient} client
-	 * @param {object} options
-	 * @param {Params} options.params
-	 * @param {(params: Params) => Key} options.key
-	 * @param {(key: Key) => Promise<Data>} options.query
-	 * @param {(params: Params) => boolean} [options.enabled]
+	 * @param {Omit<import("../tinyquery.js").QueryOptions<Params, Key, Data>, "set">} options
 	 */
 	constructor(client, options) {
-		super(client, { ...options, set: (value) => (this.#state.value = value) });
+		// the core constructor calls `set` synchronously, before this class's fields exist
+		const state = signal(CoreQuery.DEFAULT_STATE);
+		super(client, { ...options, set: (value) => (state.value = value) });
+		this.#state = state;
 	}
 
 	get data() {
